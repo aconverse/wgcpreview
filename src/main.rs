@@ -1,16 +1,16 @@
-#![windows_subsystem = "windows"]
+#![windows_subsystem = "console"]
 
 use std::mem::size_of;
 use windows::{
-    core::*,
     Foundation::TypedEventHandler,
     Graphics::Capture::*,
     Graphics::DirectX::DirectXPixelFormat,
+    Graphics::RectInt32,
     Win32::Foundation::*,
     Win32::Graphics::Direct3D::*,
     Win32::Graphics::Direct3D11::*,
-    Win32::Graphics::Dxgi::*,
     Win32::Graphics::Dxgi::Common::*,
+    Win32::Graphics::Dxgi::*,
     Win32::Graphics::Gdi::*,
     Win32::System::LibraryLoader::GetModuleHandleW,
     Win32::System::WinRT::Direct3D11::{
@@ -20,7 +20,9 @@ use windows::{
     Win32::System::WinRT::*,
     Win32::UI::HiDpi::*,
     Win32::UI::WindowsAndMessaging::*,
+    core::*,
 };
+use windows_collections::IVectorView;
 
 const WM_FRAME_ARRIVED: u32 = WM_USER + 1;
 
@@ -69,8 +71,16 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
+fn collect_regions(view: IVectorView<RectInt32>) -> Vec<RectInt32> {
+    view.into_iter().map(|a| a.clone()).collect()
+}
+
 unsafe fn present_frame(state: &AppState, frame: &Direct3D11CaptureFrame) -> Result<()> {
     unsafe {
+        println![
+            "regions {:?}",
+            frame.DirtyRegions().map(|x| collect_regions(x))
+        ];
         let surface = frame.Surface()?;
         let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
         let frame_tex: ID3D11Texture2D = access.GetInterface()?;
@@ -156,7 +166,10 @@ fn main() -> Result<()> {
             Width: mon_w,
             Height: mon_h,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
             BufferCount: 2,
             Scaling: DXGI_SCALING_STRETCH,
@@ -169,8 +182,7 @@ fn main() -> Result<()> {
         dxgi_factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
 
         // WGC capture item for the primary monitor
-        let interop =
-            windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem = interop.CreateForMonitor(hmon)?;
         let item_size = item.Size()?;
 
@@ -178,7 +190,7 @@ fn main() -> Result<()> {
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &winrt_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,
+            5,
             item_size,
         )?;
 

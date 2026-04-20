@@ -42,6 +42,7 @@ name = "wgcpreview"
 version = "0.1.0"
 dependencies = [
  "windows",
+ "windows-collections",
 ]
 
 [[package]]
