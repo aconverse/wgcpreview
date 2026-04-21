@@ -122,6 +122,7 @@ unsafe fn accumulate_frame(state: &AppState, frame: &Direct3D11CaptureFrame) -> 
                         0,
                         Some(&src_box),
                     );
+                    draw_dirty_border(&state.d3d_context, &state.accum_tex, rect);
                 }
             }
             _ => {
@@ -129,6 +130,55 @@ unsafe fn accumulate_frame(state: &AppState, frame: &Direct3D11CaptureFrame) -> 
             }
         }
         Ok(())
+    }
+}
+
+// Paints a 2-pixel magenta border on the inside edge of a dirty rect directly
+// into the accumulation texture via UpdateSubresource. The four strips overlap
+// at corners, which is fine since they're the same colour.
+unsafe fn draw_dirty_border(
+    ctx: &ID3D11DeviceContext,
+    tex: &ID3D11Texture2D,
+    rect: &RectInt32,
+) {
+    unsafe {
+        // BGRA8 magenta: B=0xFF G=0x00 R=0xFF A=0xFF
+        const M: [u8; 4] = [0xFF, 0x00, 0xFF, 0xFF];
+        const B: u32 = 2;
+
+        let x0 = rect.X as u32;
+        let y0 = rect.Y as u32;
+        let x1 = (rect.X + rect.Width) as u32;
+        let y1 = (rect.Y + rect.Height) as u32;
+        let w = x1 - x0;
+        let h = y1 - y0;
+        let bw = B.min(w);
+        let bh = B.min(h);
+
+        // One buffer sized for the largest strip we'll upload (row-major magenta).
+        let max_pixels = (w * bh).max(bw * h) as usize;
+        let buf: Vec<u8> = M.iter().copied().cycle().take(max_pixels * 4).collect();
+        let ptr: *const _ = buf.as_ptr().cast();
+
+        // top strip
+        let b = D3D11_BOX { left: x0, top: y0, front: 0, right: x1, bottom: y0 + bh, back: 1 };
+        ctx.UpdateSubresource(tex, 0, Some(&b), ptr, w * 4, 0);
+
+        // bottom strip (skip when rect is so short the top strip already covers it)
+        if y1 - bh > y0 {
+            let b = D3D11_BOX { left: x0, top: y1 - bh, front: 0, right: x1, bottom: y1, back: 1 };
+            ctx.UpdateSubresource(tex, 0, Some(&b), ptr, w * 4, 0);
+        }
+
+        // left strip
+        let b = D3D11_BOX { left: x0, top: y0, front: 0, right: x0 + bw, bottom: y1, back: 1 };
+        ctx.UpdateSubresource(tex, 0, Some(&b), ptr, bw * 4, 0);
+
+        // right strip (skip when rect is so narrow the left strip already covers it)
+        if x1 - bw > x0 {
+            let b = D3D11_BOX { left: x1 - bw, top: y0, front: 0, right: x1, bottom: y1, back: 1 };
+            ctx.UpdateSubresource(tex, 0, Some(&b), ptr, bw * 4, 0);
+        }
     }
 }
 
