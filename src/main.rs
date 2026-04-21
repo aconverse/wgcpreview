@@ -30,6 +30,7 @@ struct AppState {
     d3d_context: ID3D11DeviceContext,
     swapchain: IDXGISwapChain1,
     frame_pool: Direct3D11CaptureFramePool,
+    accum_tex: ID3D11Texture2D,
     _session: GraphicsCaptureSession,
 }
 
@@ -46,8 +47,20 @@ unsafe extern "system" fn wnd_proc(
             WM_FRAME_ARRIVED => {
                 if !state_ptr.is_null() {
                     let state = &*state_ptr;
-                    if let Ok(frame) = state.frame_pool.TryGetNextFrame() {
-                        let _ = present_frame(state, &frame);
+                    // Drain every pending frame into the accumulation buffer so we
+                    // never stall behind the pool under contention, then present once.
+                    let mut had_frame = false;
+                    loop {
+                        match state.frame_pool.TryGetNextFrame() {
+                            Ok(frame) => {
+                                let _ = accumulate_frame(state, &frame);
+                                had_frame = true;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if had_frame {
+                        let _ = present_accum(state);
                     }
                 }
                 LRESULT(0)
@@ -75,17 +88,55 @@ fn collect_regions(view: IVectorView<RectInt32>) -> Vec<RectInt32> {
     view.into_iter().map(|a| a.clone()).collect()
 }
 
-unsafe fn present_frame(state: &AppState, frame: &Direct3D11CaptureFrame) -> Result<()> {
+// Copies changed content from one WGC frame into the accumulation texture.
+// Uses per-rect CopySubresourceRegion when dirty regions are available so that
+// we can merge multiple frames without overwriting areas that haven't changed.
+// Falls back to a full CopyResource when no regions are reported.
+unsafe fn accumulate_frame(state: &AppState, frame: &Direct3D11CaptureFrame) -> Result<()> {
     unsafe {
-        println![
-            "regions {:?}",
-            frame.DirtyRegions().map(|x| collect_regions(x))
-        ];
         let surface = frame.Surface()?;
         let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
         let frame_tex: ID3D11Texture2D = access.GetInterface()?;
+
+        let regions = frame.DirtyRegions().ok().map(collect_regions);
+        println!("regions: {:?}", regions);
+
+        match regions {
+            Some(rects) if !rects.is_empty() => {
+                for rect in &rects {
+                    let src_box = D3D11_BOX {
+                        left: rect.X as u32,
+                        top: rect.Y as u32,
+                        front: 0,
+                        right: (rect.X + rect.Width) as u32,
+                        bottom: (rect.Y + rect.Height) as u32,
+                        back: 1,
+                    };
+                    state.d3d_context.CopySubresourceRegion(
+                        &state.accum_tex,
+                        0,
+                        rect.X as u32,
+                        rect.Y as u32,
+                        0,
+                        &frame_tex,
+                        0,
+                        Some(&src_box),
+                    );
+                }
+            }
+            _ => {
+                state.d3d_context.CopyResource(&state.accum_tex, &frame_tex);
+            }
+        }
+        Ok(())
+    }
+}
+
+// Copies the accumulation texture to the swapchain back buffer and presents.
+unsafe fn present_accum(state: &AppState) -> Result<()> {
+    unsafe {
         let back_buf: ID3D11Texture2D = state.swapchain.GetBuffer(0)?;
-        state.d3d_context.CopyResource(&back_buf, &frame_tex);
+        state.d3d_context.CopyResource(&back_buf, &state.accum_tex);
         state.swapchain.Present(0, DXGI_PRESENT(0)).ok()
     }
 }
@@ -166,10 +217,7 @@ fn main() -> Result<()> {
             Width: mon_w,
             Height: mon_h,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
             BufferCount: 2,
             Scaling: DXGI_SCALING_STRETCH,
@@ -181,8 +229,27 @@ fn main() -> Result<()> {
             dxgi_factory.CreateSwapChainForHwnd(&device, hwnd, &swap_desc, None, None)?;
         dxgi_factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
 
+        // Accumulation texture — same size as the swapchain, no special bind flags.
+        // Frames are merged into this before each present.
+        let accum_desc = D3D11_TEXTURE2D_DESC {
+            Width: mon_w,
+            Height: mon_h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: 0,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut accum_tex: Option<ID3D11Texture2D> = None;
+        device.CreateTexture2D(&accum_desc, None, Some(&mut accum_tex))?;
+        let accum_tex = accum_tex.unwrap();
+
         // WGC capture item for the primary monitor
-        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        let interop =
+            windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem = interop.CreateForMonitor(hmon)?;
         let item_size = item.Size()?;
 
@@ -214,6 +281,7 @@ fn main() -> Result<()> {
             d3d_context,
             swapchain,
             frame_pool,
+            accum_tex,
             _session: session,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
