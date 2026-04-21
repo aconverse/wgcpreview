@@ -25,12 +25,14 @@ use windows::{
 use windows_collections::IVectorView;
 
 const WM_FRAME_ARRIVED: u32 = WM_USER + 1;
+const CMD_TOGGLE_DIRTY_RECTS: u16 = 1;
 
 struct AppState {
     d3d_context: ID3D11DeviceContext,
     swapchain: IDXGISwapChain1,
     frame_pool: Direct3D11CaptureFramePool,
     accum_tex: ID3D11Texture2D,
+    dirty_rects: bool,
     _session: GraphicsCaptureSession,
 }
 
@@ -62,6 +64,16 @@ unsafe extern "system" fn wnd_proc(
                     if had_frame {
                         let _ = present_accum(state);
                     }
+                }
+                LRESULT(0)
+            }
+            WM_COMMAND => {
+                if !state_ptr.is_null()
+                    && (wparam.0 & 0xFFFF) as u16 == CMD_TOGGLE_DIRTY_RECTS
+                {
+                    let state = &mut *state_ptr;
+                    state.dirty_rects = !state.dirty_rects;
+                    println!("dirty rects: {}", state.dirty_rects);
                 }
                 LRESULT(0)
             }
@@ -122,7 +134,9 @@ unsafe fn accumulate_frame(state: &AppState, frame: &Direct3D11CaptureFrame) -> 
                         0,
                         Some(&src_box),
                     );
-                    draw_dirty_border(&state.d3d_context, &state.accum_tex, rect);
+                    if state.dirty_rects {
+                        draw_dirty_border(&state.d3d_context, &state.accum_tex, rect);
+                    }
                 }
             }
             _ => {
@@ -332,18 +346,29 @@ fn main() -> Result<()> {
             swapchain,
             frame_pool,
             accum_tex,
+            dirty_rects: false,
             _session: session,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+
+        // Ctrl+B toggles the dirty-rect border overlay.
+        let haccel = CreateAcceleratorTableW(&[ACCEL {
+            fVirt: FVIRTKEY | FCONTROL,
+            key: b'B' as u16,
+            cmd: CMD_TOGGLE_DIRTY_RECTS,
+        }])?;
 
         let _ = ShowWindow(hwnd, SW_SHOW);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            if TranslateAcceleratorW(hwnd, haccel, &msg) == 0 {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
 
+        let _ = DestroyAcceleratorTable(haccel);
         RoUninitialize();
         Ok(())
     }
