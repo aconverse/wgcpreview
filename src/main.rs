@@ -26,6 +26,8 @@ use windows_collections::IVectorView;
 
 const WM_FRAME_ARRIVED: u32 = WM_USER + 1;
 const CMD_TOGGLE_DIRTY_RECTS: u16 = 1;
+const CMD_TOGGLE_HIDE: u16 = 2;
+const CMD_TOGGLE_AOT: u16 = 3;
 
 struct AppState {
     d3d_context: ID3D11DeviceContext,
@@ -33,6 +35,8 @@ struct AppState {
     frame_pool: Direct3D11CaptureFramePool,
     accum_tex: ID3D11Texture2D,
     dirty_rects: bool,
+    hidden_from_capture: bool,
+    always_on_top: bool,
     _session: GraphicsCaptureSession,
 }
 
@@ -68,12 +72,37 @@ unsafe extern "system" fn wnd_proc(
                 LRESULT(0)
             }
             WM_COMMAND => {
-                if !state_ptr.is_null()
-                    && (wparam.0 & 0xFFFF) as u16 == CMD_TOGGLE_DIRTY_RECTS
-                {
+                if !state_ptr.is_null() {
                     let state = &mut *state_ptr;
-                    state.dirty_rects = !state.dirty_rects;
-                    println!("dirty rects: {}", state.dirty_rects);
+                    match (wparam.0 & 0xFFFF) as u16 {
+                        CMD_TOGGLE_DIRTY_RECTS => {
+                            state.dirty_rects = !state.dirty_rects;
+                            println!("dirty rects: {}", state.dirty_rects);
+                        }
+                        CMD_TOGGLE_HIDE => {
+                            state.hidden_from_capture = !state.hidden_from_capture;
+                            let affinity = if state.hidden_from_capture {
+                                WDA_EXCLUDEFROMCAPTURE
+                            } else {
+                                WDA_NONE
+                            };
+                            let _ = SetWindowDisplayAffinity(hwnd, affinity);
+                            println!("hidden from capture: {}", state.hidden_from_capture);
+                        }
+                        CMD_TOGGLE_AOT => {
+                            state.always_on_top = !state.always_on_top;
+                            let insert_after =
+                                if state.always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+                            let _ = SetWindowPos(
+                                hwnd,
+                                Some(insert_after),
+                                0, 0, 0, 0,
+                                SWP_NOMOVE | SWP_NOSIZE,
+                            );
+                            println!("always on top: {}", state.always_on_top);
+                        }
+                        _ => {}
+                    }
                 }
                 LRESULT(0)
             }
@@ -347,16 +376,18 @@ fn main() -> Result<()> {
             frame_pool,
             accum_tex,
             dirty_rects: false,
+            hidden_from_capture: false,
+            always_on_top: false,
             _session: session,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
 
         // Ctrl+B toggles the dirty-rect border overlay.
-        let haccel = CreateAcceleratorTableW(&[ACCEL {
-            fVirt: FVIRTKEY | FCONTROL,
-            key: b'B' as u16,
-            cmd: CMD_TOGGLE_DIRTY_RECTS,
-        }])?;
+        let haccel = CreateAcceleratorTableW(&[
+            ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'B' as u16, cmd: CMD_TOGGLE_DIRTY_RECTS },
+            ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'H' as u16, cmd: CMD_TOGGLE_HIDE },
+            ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'A' as u16, cmd: CMD_TOGGLE_AOT },
+        ])?;
 
         let _ = ShowWindow(hwnd, SW_SHOW);
 
