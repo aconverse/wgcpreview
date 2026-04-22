@@ -203,9 +203,10 @@ unsafe fn accumulate_frame(state: &AppState, frame: &Direct3D11CaptureFrame) -> 
     }
 }
 
-// Paints a 2-pixel magenta border on the inside edge of a dirty rect directly
-// into the accumulation texture via UpdateSubresource. The four strips overlap
-// at corners, which is fine since they're the same colour.
+// Paints a 2-pixel magenta border on the outside edge of a dirty rect directly
+// into the accumulation texture via UpdateSubresource. The top/bottom strips
+// span the full outer width so they cover the corners; left/right fill only
+// the band between them. Strips are clamped to the texture bounds.
 unsafe fn draw_dirty_border(
     ctx: &ID3D11DeviceContext,
     tex: &ID3D11Texture2D,
@@ -216,38 +217,55 @@ unsafe fn draw_dirty_border(
         const M: [u8; 4] = [0xFF, 0x00, 0xFF, 0xFF];
         const B: u32 = 2;
 
-        let x0 = rect.X as u32;
-        let y0 = rect.Y as u32;
-        let x1 = (rect.X + rect.Width) as u32;
-        let y1 = (rect.Y + rect.Height) as u32;
-        let w = x1 - x0;
-        let h = y1 - y0;
-        let bw = B.min(w);
-        let bh = B.min(h);
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        tex.GetDesc(&mut desc);
+
+        let ix0 = rect.X as u32;
+        let iy0 = rect.Y as u32;
+        let ix1 = (rect.X + rect.Width) as u32;
+        let iy1 = (rect.Y + rect.Height) as u32;
+        let ox0 = ix0.saturating_sub(B);
+        let oy0 = iy0.saturating_sub(B);
+        let ox1 = (ix1 + B).min(desc.Width);
+        let oy1 = (iy1 + B).min(desc.Height);
+
+        let outer_w = ox1 - ox0;
+        let top_h = iy0 - oy0;
+        let bottom_h = oy1 - iy1;
+        let left_w = ix0 - ox0;
+        let right_w = ox1 - ix1;
 
         // One buffer sized for the largest strip we'll upload (row-major magenta).
-        let max_pixels = (w * bh).max(bw * h) as usize;
+        let max_pixels = (outer_w * top_h.max(bottom_h))
+            .max((iy1 - iy0) * left_w.max(right_w)) as usize;
+        if max_pixels == 0 {
+            return;
+        }
         let buf: Vec<u8> = M.iter().copied().cycle().take(max_pixels * 4).collect();
         let ptr: *const _ = buf.as_ptr().cast();
 
-        // top strip
-        let b = D3D11_BOX { left: x0, top: y0, front: 0, right: x1, bottom: y0 + bh, back: 1 };
-        ctx.UpdateSubresource(tex, 0, Some(&b), ptr, w * 4, 0);
-
-        // bottom strip (skip when rect is so short the top strip already covers it)
-        if y1 - bh > y0 {
-            let b = D3D11_BOX { left: x0, top: y1 - bh, front: 0, right: x1, bottom: y1, back: 1 };
-            ctx.UpdateSubresource(tex, 0, Some(&b), ptr, w * 4, 0);
+        // top strip (full outer width, covers top corners)
+        if top_h > 0 {
+            let b = D3D11_BOX { left: ox0, top: oy0, front: 0, right: ox1, bottom: iy0, back: 1 };
+            ctx.UpdateSubresource(tex, 0, Some(&b), ptr, outer_w * 4, 0);
         }
 
-        // left strip
-        let b = D3D11_BOX { left: x0, top: y0, front: 0, right: x0 + bw, bottom: y1, back: 1 };
-        ctx.UpdateSubresource(tex, 0, Some(&b), ptr, bw * 4, 0);
+        // bottom strip (full outer width, covers bottom corners)
+        if bottom_h > 0 {
+            let b = D3D11_BOX { left: ox0, top: iy1, front: 0, right: ox1, bottom: oy1, back: 1 };
+            ctx.UpdateSubresource(tex, 0, Some(&b), ptr, outer_w * 4, 0);
+        }
 
-        // right strip (skip when rect is so narrow the left strip already covers it)
-        if x1 - bw > x0 {
-            let b = D3D11_BOX { left: x1 - bw, top: y0, front: 0, right: x1, bottom: y1, back: 1 };
-            ctx.UpdateSubresource(tex, 0, Some(&b), ptr, bw * 4, 0);
+        // left strip (only the middle band; corners are handled above)
+        if left_w > 0 {
+            let b = D3D11_BOX { left: ox0, top: iy0, front: 0, right: ix0, bottom: iy1, back: 1 };
+            ctx.UpdateSubresource(tex, 0, Some(&b), ptr, left_w * 4, 0);
+        }
+
+        // right strip
+        if right_w > 0 {
+            let b = D3D11_BOX { left: ix1, top: iy0, front: 0, right: ox1, bottom: iy1, back: 1 };
+            ctx.UpdateSubresource(tex, 0, Some(&b), ptr, right_w * 4, 0);
         }
     }
 }
