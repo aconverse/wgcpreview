@@ -133,6 +133,29 @@ fn collect_regions(view: IVectorView<RectInt32>) -> Vec<RectInt32> {
     view.into_iter().map(|a| a.clone()).collect()
 }
 
+// Parses `--hwnd <hex>` / `--hwnd=<hex>` from argv. Hex accepts an optional
+// `0x` prefix. Returns Ok(None) when no target is specified (monitor capture).
+fn parse_target_hwnd() -> std::result::Result<Option<HWND>, String> {
+    let mut args = std::env::args().skip(1);
+    let mut raw: Option<String> = None;
+    while let Some(arg) = args.next() {
+        if let Some(v) = arg.strip_prefix("--hwnd=") {
+            raw = Some(v.to_string());
+        } else if arg == "--hwnd" {
+            raw = Some(args.next().ok_or_else(|| "--hwnd requires a value".to_string())?);
+        } else {
+            return Err(format!("unknown argument: {}", arg));
+        }
+    }
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(&s);
+    let bits = usize::from_str_radix(trimmed, 16)
+        .map_err(|e| format!("invalid --hwnd hex value {:?}: {}", s, e))?;
+    Ok(Some(HWND(bits as *mut _)))
+}
+
 // Copies changed content from one WGC frame into the accumulation texture.
 // Uses per-rect CopySubresourceRegion when dirty regions are available so that
 // we can merge multiple frames without overwriting areas that haven't changed.
@@ -239,6 +262,15 @@ unsafe fn present_accum(state: &AppState) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    let target_hwnd = match parse_target_hwnd() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            eprintln!("usage: wgcpreview [--hwnd <hex>]");
+            std::process::exit(2);
+        }
+    };
+
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         RoInitialize(RO_INIT_MULTITHREADED)?;
@@ -252,8 +284,39 @@ fn main() -> Result<()> {
         GetMonitorInfoW(hmon, &mut mi).ok()?;
         let mon_w = (mi.rcMonitor.right - mi.rcMonitor.left) as u32;
         let mon_h = (mi.rcMonitor.bottom - mi.rcMonitor.top) as u32;
-        let win_w = (mon_w / 2) as i32;
-        let win_h = (mon_h / 2) as i32;
+
+        // WGC capture item: target window when --hwnd was given, primary
+        // monitor otherwise. Created before the preview window so we can size
+        // the preview to match the capture's aspect ratio.
+        let interop =
+            windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        let item: GraphicsCaptureItem = match target_hwnd {
+            Some(h) => interop.CreateForWindow(h)?,
+            None => interop.CreateForMonitor(hmon)?,
+        };
+        let item_size = item.Size()?;
+        let cap_w = (item_size.Width.max(1)) as u32;
+        let cap_h = (item_size.Height.max(1)) as u32;
+
+        // Fit the capture's aspect into a half-monitor box. DXGI_SCALING_STRETCH
+        // otherwise distorts window captures whose aspect differs from the monitor's.
+        let max_w = mon_w / 2;
+        let max_h = mon_h / 2;
+        let (client_w, client_h) = if cap_w * max_h > cap_h * max_w {
+            (max_w, ((cap_h as u64 * max_w as u64) / cap_w as u64) as u32)
+        } else {
+            (((cap_w as u64 * max_h as u64) / cap_h as u64) as u32, max_h)
+        };
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let mut wr = RECT {
+            left: 0,
+            top: 0,
+            right: client_w as i32,
+            bottom: client_h as i32,
+        };
+        AdjustWindowRect(&mut wr, style, false)?;
+        let win_w = wr.right - wr.left;
+        let win_h = wr.bottom - wr.top;
 
         // Window class
         let hinstance = HINSTANCE(GetModuleHandleW(None)?.0);
@@ -271,7 +334,7 @@ fn main() -> Result<()> {
             WS_EX_NOREDIRECTIONBITMAP,
             class_name,
             w!("WGC Preview"),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            style,
             0,
             0,
             win_w,
@@ -311,8 +374,8 @@ fn main() -> Result<()> {
             adapter.GetParent()?
         };
         let swap_desc = DXGI_SWAP_CHAIN_DESC1 {
-            Width: mon_w,
-            Height: mon_h,
+            Width: cap_w,
+            Height: cap_h,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
@@ -329,8 +392,8 @@ fn main() -> Result<()> {
         // Accumulation texture — same size as the swapchain, no special bind flags.
         // Frames are merged into this before each present.
         let accum_desc = D3D11_TEXTURE2D_DESC {
-            Width: mon_w,
-            Height: mon_h,
+            Width: cap_w,
+            Height: cap_h,
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -343,12 +406,6 @@ fn main() -> Result<()> {
         let mut accum_tex: Option<ID3D11Texture2D> = None;
         device.CreateTexture2D(&accum_desc, None, Some(&mut accum_tex))?;
         let accum_tex = accum_tex.unwrap();
-
-        // WGC capture item for the primary monitor
-        let interop =
-            windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-        let item: GraphicsCaptureItem = interop.CreateForMonitor(hmon)?;
-        let item_size = item.Size()?;
 
         // Frame pool — free-threaded so no DispatcherQueue required
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
