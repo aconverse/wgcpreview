@@ -37,6 +37,7 @@ struct AppState {
     dirty_rects: bool,
     hidden_from_capture: bool,
     always_on_top: bool,
+    held_frame: Option<Direct3D11CaptureFrame>,
     _session: GraphicsCaptureSession,
 }
 
@@ -52,14 +53,17 @@ unsafe extern "system" fn wnd_proc(
         match msg {
             WM_FRAME_ARRIVED => {
                 if !state_ptr.is_null() {
-                    let state = &*state_ptr;
+                    let state = &mut *state_ptr;
                     // Drain every pending frame into the accumulation buffer so we
                     // never stall behind the pool under contention, then present once.
+                    // Each new frame replaces held_frame, releasing the previous one
+                    // only after its successor is in hand — stressing the pool.
                     let mut had_frame = false;
                     loop {
                         match state.frame_pool.TryGetNextFrame() {
                             Ok(frame) => {
                                 let _ = accumulate_frame(state, &frame);
+                                state.held_frame = Some(frame);
                                 had_frame = true;
                             }
                             Err(_) => break,
@@ -350,7 +354,7 @@ fn main() -> Result<()> {
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &winrt_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            5,
+            2,
             item_size,
         )?;
 
@@ -378,6 +382,7 @@ fn main() -> Result<()> {
             dirty_rects: false,
             hidden_from_capture: false,
             always_on_top: false,
+            held_frame: None,
             _session: session,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
