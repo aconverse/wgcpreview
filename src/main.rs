@@ -59,15 +59,10 @@ unsafe extern "system" fn wnd_proc(
                     // Each new frame replaces held_frame, releasing the previous one
                     // only after its successor is in hand — stressing the pool.
                     let mut had_frame = false;
-                    loop {
-                        match state.frame_pool.TryGetNextFrame() {
-                            Ok(frame) => {
-                                let _ = accumulate_frame(state, &frame);
-                                state.held_frame = Some(frame);
-                                had_frame = true;
-                            }
-                            Err(_) => break,
-                        }
+                    while let Ok(frame) = state.frame_pool.TryGetNextFrame() {
+                        let _ = accumulate_frame(state, &frame);
+                        state.held_frame = Some(frame);
+                        had_frame = true;
                     }
                     if had_frame {
                         let _ = present_accum(state);
@@ -136,7 +131,7 @@ unsafe extern "system" fn wnd_proc(
 }
 
 fn collect_regions(view: IVectorView<RectInt32>) -> Vec<RectInt32> {
-    view.into_iter().map(|a| a.clone()).collect()
+    view.into_iter().collect()
 }
 
 // Parses `--hwnd <hex>` / `--hwnd=<hex>` from argv. Hex accepts an optional
