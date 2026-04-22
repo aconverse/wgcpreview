@@ -95,12 +95,18 @@ unsafe extern "system" fn wnd_proc(
                         }
                         CMD_TOGGLE_AOT => {
                             state.always_on_top = !state.always_on_top;
-                            let insert_after =
-                                if state.always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+                            let insert_after = if state.always_on_top {
+                                HWND_TOPMOST
+                            } else {
+                                HWND_NOTOPMOST
+                            };
                             let _ = SetWindowPos(
                                 hwnd,
                                 Some(insert_after),
-                                0, 0, 0, 0,
+                                0,
+                                0,
+                                0,
+                                0,
                                 SWP_NOMOVE | SWP_NOSIZE,
                             );
                             println!("always on top: {}", state.always_on_top);
@@ -142,7 +148,10 @@ fn parse_target_hwnd() -> std::result::Result<Option<HWND>, String> {
         if let Some(v) = arg.strip_prefix("--hwnd=") {
             raw = Some(v.to_string());
         } else if arg == "--hwnd" {
-            raw = Some(args.next().ok_or_else(|| "--hwnd requires a value".to_string())?);
+            raw = Some(
+                args.next()
+                    .ok_or_else(|| "--hwnd requires a value".to_string())?,
+            );
         } else {
             return Err(format!("unknown argument: {}", arg));
         }
@@ -150,7 +159,10 @@ fn parse_target_hwnd() -> std::result::Result<Option<HWND>, String> {
     let Some(s) = raw else {
         return Ok(None);
     };
-    let trimmed = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(&s);
+    let trimmed = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(&s);
     let bits = usize::from_str_radix(trimmed, 16)
         .map_err(|e| format!("invalid --hwnd hex value {:?}: {}", s, e))?;
     Ok(Some(HWND(bits as *mut _)))
@@ -207,11 +219,7 @@ unsafe fn accumulate_frame(state: &AppState, frame: &Direct3D11CaptureFrame) -> 
 // into the accumulation texture via UpdateSubresource. The top/bottom strips
 // span the full outer width so they cover the corners; left/right fill only
 // the band between them. Strips are clamped to the texture bounds.
-unsafe fn draw_dirty_border(
-    ctx: &ID3D11DeviceContext,
-    tex: &ID3D11Texture2D,
-    rect: &RectInt32,
-) {
+unsafe fn draw_dirty_border(ctx: &ID3D11DeviceContext, tex: &ID3D11Texture2D, rect: &RectInt32) {
     unsafe {
         // BGRA8 magenta: B=0xFF G=0x00 R=0xFF A=0xFF
         const M: [u8; 4] = [0xFF, 0x00, 0xFF, 0xFF];
@@ -236,8 +244,8 @@ unsafe fn draw_dirty_border(
         let right_w = ox1 - ix1;
 
         // One buffer sized for the largest strip we'll upload (row-major magenta).
-        let max_pixels = (outer_w * top_h.max(bottom_h))
-            .max((iy1 - iy0) * left_w.max(right_w)) as usize;
+        let max_pixels =
+            (outer_w * top_h.max(bottom_h)).max((iy1 - iy0) * left_w.max(right_w)) as usize;
         if max_pixels == 0 {
             return;
         }
@@ -246,25 +254,53 @@ unsafe fn draw_dirty_border(
 
         // top strip (full outer width, covers top corners)
         if top_h > 0 {
-            let b = D3D11_BOX { left: ox0, top: oy0, front: 0, right: ox1, bottom: iy0, back: 1 };
+            let b = D3D11_BOX {
+                left: ox0,
+                top: oy0,
+                front: 0,
+                right: ox1,
+                bottom: iy0,
+                back: 1,
+            };
             ctx.UpdateSubresource(tex, 0, Some(&b), ptr, outer_w * 4, 0);
         }
 
         // bottom strip (full outer width, covers bottom corners)
         if bottom_h > 0 {
-            let b = D3D11_BOX { left: ox0, top: iy1, front: 0, right: ox1, bottom: oy1, back: 1 };
+            let b = D3D11_BOX {
+                left: ox0,
+                top: iy1,
+                front: 0,
+                right: ox1,
+                bottom: oy1,
+                back: 1,
+            };
             ctx.UpdateSubresource(tex, 0, Some(&b), ptr, outer_w * 4, 0);
         }
 
         // left strip (only the middle band; corners are handled above)
         if left_w > 0 {
-            let b = D3D11_BOX { left: ox0, top: iy0, front: 0, right: ix0, bottom: iy1, back: 1 };
+            let b = D3D11_BOX {
+                left: ox0,
+                top: iy0,
+                front: 0,
+                right: ix0,
+                bottom: iy1,
+                back: 1,
+            };
             ctx.UpdateSubresource(tex, 0, Some(&b), ptr, left_w * 4, 0);
         }
 
         // right strip
         if right_w > 0 {
-            let b = D3D11_BOX { left: ix1, top: iy0, front: 0, right: ox1, bottom: iy1, back: 1 };
+            let b = D3D11_BOX {
+                left: ix1,
+                top: iy0,
+                front: 0,
+                right: ox1,
+                bottom: iy1,
+                back: 1,
+            };
             ctx.UpdateSubresource(tex, 0, Some(&b), ptr, right_w * 4, 0);
         }
     }
@@ -306,8 +342,7 @@ fn main() -> Result<()> {
         // WGC capture item: target window when --hwnd was given, primary
         // monitor otherwise. Created before the preview window so we can size
         // the preview to match the capture's aspect ratio.
-        let interop =
-            windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem = match target_hwnd {
             Some(h) => interop.CreateForWindow(h)?,
             None => interop.CreateForMonitor(hmon)?,
@@ -395,7 +430,10 @@ fn main() -> Result<()> {
             Width: cap_w,
             Height: cap_h,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
             BufferCount: 2,
             Scaling: DXGI_SCALING_STRETCH,
@@ -415,7 +453,10 @@ fn main() -> Result<()> {
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: 0,
             CPUAccessFlags: 0,
@@ -464,9 +505,21 @@ fn main() -> Result<()> {
 
         // Ctrl+B toggles the dirty-rect border overlay.
         let haccel = CreateAcceleratorTableW(&[
-            ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'B' as u16, cmd: CMD_TOGGLE_DIRTY_RECTS },
-            ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'H' as u16, cmd: CMD_TOGGLE_HIDE },
-            ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'A' as u16, cmd: CMD_TOGGLE_AOT },
+            ACCEL {
+                fVirt: FVIRTKEY | FCONTROL,
+                key: b'B' as u16,
+                cmd: CMD_TOGGLE_DIRTY_RECTS,
+            },
+            ACCEL {
+                fVirt: FVIRTKEY | FCONTROL,
+                key: b'H' as u16,
+                cmd: CMD_TOGGLE_HIDE,
+            },
+            ACCEL {
+                fVirt: FVIRTKEY | FCONTROL,
+                key: b'A' as u16,
+                cmd: CMD_TOGGLE_AOT,
+            },
         ])?;
 
         let _ = ShowWindow(hwnd, SW_SHOW);
